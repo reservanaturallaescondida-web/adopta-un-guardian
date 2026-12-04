@@ -1,4 +1,5 @@
-// netlify/functions/registrar-intencion.js  (v57, v58: pago de cuotas desde el portal, v61: limpieza de texto)
+// netlify/functions/registrar-intencion.js  (v57, v58: pago de cuotas desde el portal, v61: limpieza de texto,
+//                                           v63: clave propia y sesión del panel)
 //
 // Primer paso de TODO pago real (Wompi, Nequi, PSE, PayPal, Efectivo).
 // El navegador del adoptante llama aquí ANTES de pagar. Esta función:
@@ -19,11 +20,23 @@
 // control; la comilla simple ' se cambia por ’ (así "D'Angelo" se conserva).
 // El panel además escapa todo al mostrarlo (doble protección).
 //
+// v63 — CLAVE PROPIA Y DATOS:
+//   • Una persona nueva elige su clave de 6 dígitos en el formulario; aquí se
+//     rechaza si es fácil y se guarda SOLO cifrada (intenciones_pago.clave_hash).
+//     Al aprobarse el pago pasa a su adopción. Nunca se guarda legible.
+//   • Quien ya es adoptante adopta otro guardián o paga desde su panel: el
+//     servidor toma sus datos de la sesión (cookie), no del navegador.
+//   • Una cédula que ya tiene adopciones no puede empezar otra sin entrar a su
+//     panel (nadie puede colgarse de la cédula de otra persona).
+//   • Las cuotas de una adopción existente nunca cambian el correo/teléfono guardado.
+//   • Se guarda la fecha de la autorización de datos (Ley 1581).
+//
 // Variables de entorno (ya existentes): SUPABASE_SERVICE_ROLE_KEY,
-// WOMPI_INTEGRITY_SECRET.
+// WOMPI_INTEGRITY_SECRET; y PORTAL_PEPPER (v63).
 
 const crypto = require('crypto');
 const F = require('../lib/finanzas');
+const K = require('../lib/clave-adoptante');
 
 const METODOS = { wom: 'Wompi', neq: 'Nequi', pse: 'PSE / Transferencia', pal: 'PayPal', efe: 'Efectivo' };
 const resp = (code, obj) => ({ statusCode: code, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, body: JSON.stringify(obj) });
@@ -56,18 +69,18 @@ exports.handler = async (event) => {
 
   if (!/^[A-Za-z0-9_-]{6,64}$/.test(reference)) return resp(400, { error: 'Referencia inválida.' });
 
-  // v58: pago de cuotas desde el portal en otro dispositivo — el adoptante se
-  // identifica con correo + clave y el servidor pone su cédula (el navegador no la tiene).
-  // v60: también sirve para adoptar OTRO guardián con los datos ya guardados:
-  // el servidor toma cédula, nombre, correo, teléfono y ciudad de la cuenta.
+  // v58/v60/v63: desde el panel (cookie de sesión) el servidor pone la cédula y los
+  // datos de la cuenta; el navegador no los tiene ni los puede cambiar.
   let nom = limpio(b.nom, 120), email = txt(b.email, 160).toLowerCase(), tel = telLimpio(b.tel, 40), ciu = limpio(b.ciu, 120);
-  if (b.portal_email && b.portal_pin) {
-    try {
-      const a = await F.verificarAccesoPortal(b.portal_email, b.portal_pin);
-      cc = String(a.cc); nom = limpio(a.nom, 120) || nom; email = txt(a.email, 160).toLowerCase() || email;
-      tel = telLimpio(a.tel, 40) || tel; ciu = limpio(a.ciu, 120) || ciu;
-    }
-    catch (e) { return resp(e.status && e.status < 500 ? e.status : 500, { error: e.message || 'No pudimos verificar tu acceso.' }); }
+  let desdePanel = false;
+  if (b.desde_panel || b.portal_email) {
+    let s = null;
+    try { s = await K.sesionVigente(event, ['full']); } catch (e) { return resp(e.status || 500, { error: e.message }); }
+    if (!s) return resp(401, { error: 'Tu sesión del panel venció. Entra de nuevo con tu correo y tu clave.', codigo: 'sesion' });
+    const a = s.filas[0];
+    cc = String(s.cc); nom = limpio(a.nom, 120) || nom; email = txt(a.email, 160).toLowerCase() || email;
+    tel = telLimpio(a.tel, 40) || tel; ciu = limpio(a.ciu, 120) || ciu;
+    desdePanel = true;
   }
   if (!METODOS[metodo]) return resp(400, { error: 'Método de pago inválido.' });
   if (!/^\d{6,12}$/.test(cc)) return resp(400, { error: 'La cédula debe tener entre 6 y 12 dígitos.' });
@@ -76,8 +89,8 @@ exports.handler = async (event) => {
   if (!/^G-\d{3}$/.test(gid)) return resp(400, { error: 'Guardián inválido.' });
 
   try {
-    const cfg = await F.leerConfig(); const C = F.calcular(cfg);
-    if (!(mes >= 1 && mes <= C.meses)) return resp(400, { error: 'Cuota inválida.' });
+    const cfg = await F.leerConfig();
+    if (!(mes >= 1 && mes <= Math.max(cfg.meses, 24))) return resp(400, { error: 'Cuota inválida.' });
 
     // Referencia ya usada → no se repite (cada intento de pago tiene la suya)
     if (await F.leerIntencion(reference)) return resp(409, { error: 'Esta referencia de pago ya fue usada. Recarga la página e intenta de nuevo.' });
@@ -90,17 +103,41 @@ exports.handler = async (event) => {
     // v60: una adopción = cédula + guardián (una persona puede tener varias)
     const existente = await F.resolverAdopcion(cc, gid);
     const aid = existente?.id || F.idAdopcion(cc, gid);
+    const persona = existente || await F.leerAdoptante(cc);
+    let claveHash = null; let autoriza = null;
     if (mes === 1) {
       if (!(await F.guardianLibrePara(gid, cc))) return resp(409, { error: 'Este guardián acaba de ser adoptado por otra persona. Por favor elige otro.' });
+      // v63: una cédula que ya tiene adopciones solo adopta otro guardián desde su panel
+      if (persona && !existente && !desdePanel) {
+        return resp(409, { error: 'Esta cédula ya tiene un guardián. Entra a tu panel con tu correo y tu clave y usa "Adoptar otro guardián".', codigo: 'ya_adoptante' });
+      }
+      // v63: persona nueva → su clave de 6 dígitos (cifrada) y su autorización de datos
+      if (!persona) {
+        if (b.clave != null && b.clave !== '') {
+          const motivo = K.motivoClaveDebil(String(b.clave), cc);
+          if (motivo) return resp(400, { error: motivo, codigo: 'clave' });
+          if (b.autoriza_datos !== true) return resp(400, { error: 'Para adoptar debes autorizar el tratamiento de tus datos personales (casilla del paso 1).', codigo: 'autoriza' });
+          try { claveHash = await K.cifrar(String(b.clave)); } catch (e) { return resp(e.status || 500, { error: e.message }); }
+          autoriza = new Date().toISOString();
+        }
+      }
     } else if (!existente) {
       return resp(404, { error: 'No encontramos tu adopción de ese guardián. Contáctanos por WhatsApp.' });
     }
+    // v63: las cuotas de una adopción existente usan los datos guardados (no los del navegador)
+    if (existente && !desdePanel) {
+      nom = limpio(existente.nom, 120) || nom; email = txt(existente.email, 160).toLowerCase() || email;
+      tel = telLimpio(existente.tel, 40) || tel; ciu = limpio(existente.ciu, 120) || ciu;
+    }
+    const C = F.calculoPara(existente, cfg);
 
+    if (!(mes >= 1 && mes <= C.meses)) return resp(400, { error: 'Cuota inválida.' });
     const monto = Math.round(await F.montoDeCuota(aid, mes, C));
     const intencion = {
       reference, metodo, mes, monto, cc, adopcion_id: aid, nom, email: email || null, tel: tel || null, ciu: ciu || null,
       guardian_id: gid, guardian_nombre: gnom || null, comprobante: comprobante || null,
       estado: 'pendiente', creado_en: new Date().toISOString(),
+      ...(claveHash ? { clave_hash: claveHash } : {}), ...(autoriza ? { autoriza_datos_en: autoriza } : {}),
     };
     await F.upsert('intenciones_pago', [intencion], true);
 
