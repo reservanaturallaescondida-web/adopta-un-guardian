@@ -2,9 +2,19 @@
   publish = "."
   functions = "netlify/functions"
 
+# v63: cabeceras de seguridad.
+#  - HSTS: el navegador solo usa https con este sitio (protege la cookie de sesión).
+#  - Permissions-Policy: la página no puede usar cámara, micrófono ni ubicación.
+#  - Content-Security-Policy-Report-Only: lista de los únicos sitios de los que la
+#    página carga código. Por ahora solo AVISA en la consola (no bloquea nada);
+#    cuando se confirme que no aparecen avisos, se cambia el nombre a
+#    "Content-Security-Policy" para que bloquee.
 [[headers]]
   for = "/*"
   [headers.values]
     X-Frame-Options = "SAMEORIGIN"
     X-Content-Type-Options = "nosniff"
     Referrer-Policy = "strict-origin-when-cross-origin"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(), payment=(self \"https://checkout.wompi.co\")"
+    Content-Security-Policy-Report-Only = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://checkout.wompi.co https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' https://rbryttidysmkkjmmsezj.supabase.co wss://rbryttidysmkkjmmsezj.supabase.co https://api.emailjs.com https://production.wompi.co https://checkout.wompi.co; frame-src https://checkout.wompi.co https://challenges.cloudflare.com https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com; form-action 'self' https://checkout.wompi.co; base-uri 'self'; object-src 'none'"
