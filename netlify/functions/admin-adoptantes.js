@@ -1,4 +1,10 @@
-// netlify/functions/admin-adoptantes.js  (v61: acceso con sesión + confirmación con código)
+// netlify/functions/admin-adoptantes.js  (v61: acceso con sesión + confirmación con código, v62: enviar contrato,
+//                                         v63: liquidación final, restablecer clave del adoptante)
+//
+// v63 — la planilla ya NO trae claves de adoptantes (ni legibles ni cifradas):
+// solo si la persona ya creó su clave propia (tiene_clave). Si alguien la olvida,
+// 'restablecer_clave' genera un código temporal de 8 dígitos (24 h, un solo uso)
+// que se muestra UNA vez al administrador.
 //
 // Función protegida para administrar la planilla de Adoptantes y la
 // configuración del sitio en Supabase — el único camino que puede LEER la
@@ -27,6 +33,7 @@
 const crypto = require('crypto');
 const F = require('../lib/finanzas'); // v57: cuotas, contabilidad e intenciones de pago
 const S = require('../lib/admin-sesion'); // v61: sesión, código de la app
+const K = require('../lib/clave-adoptante'); // v63: clave propia del adoptante
 
 const SUPABASE_URL = process.env.SUPABASE_URL_OVERRIDE || 'https://rbryttidysmkkjmmsezj.supabase.co';
 
@@ -39,7 +46,19 @@ const ACCIONES_DELICADAS = new Set([
   'importar_finanzas',
   'verificar_intencion', // dar por recibido un pago
   'registrar_pago',
+  'restablecer_clave',   // v63: código temporal para que el adoptante cree una clave nueva
+  'liquidar',            // v63: liquidación final de una adopción
 ]);
+
+// v63: columnas que nunca salen del servidor
+const SECRETAS = ['clave_hash', 'clave_temporal_hash', 'pin'];
+function sinSecretos(a) {
+  const x = { ...a };
+  x.tiene_clave = !!a.clave_hash;
+  x.clave_temporal_activa = !!(a.clave_temporal_hash && a.clave_temporal_vence && new Date(a.clave_temporal_vence) > new Date());
+  SECRETAS.forEach((k) => delete x[k]);
+  return x;
+}
 
 async function supabaseFetch(path, opciones){
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -116,7 +135,7 @@ async function manejar(accion, body) {
         console.error('Error al leer adoptantes:', resp.status, texto);
         return { statusCode: 502, body: JSON.stringify({ error: 'No se pudo leer la planilla desde Supabase.' }) };
       }
-      const adoptantes = await resp.json();
+      const adoptantes = (await resp.json()).map(sinSecretos);
       return { statusCode: 200, headers: {'Content-Type':'application/json'}, body: JSON.stringify({ adoptantes }) };
     }
 
@@ -196,12 +215,13 @@ async function manejar(accion, body) {
 
     // Todo lo que el panel necesita: cuotas, libro contable, pagos por verificar y alertas
     if (accion === 'leer_finanzas') {
-      const [cuotas, libro, intenciones] = await Promise.all([
+      const [cuotas, libro, intenciones, liquidaciones] = await Promise.all([
         F.leer('cuotas?select=*&order=adopcion_id.asc,mes.asc'),
         F.leer('libro_contable?select=*&order=fecha.asc,creado_en.asc'),
         F.leer('intenciones_pago?select=reference,metodo,mes,monto,cc,adopcion_id,nom,guardian_id,comprobante,estado,creado_en&estado=in.(pendiente,aprobado_conflicto,monto_incorrecto)&order=creado_en.desc&limit=500'),
+        F.leer('liquidaciones?select=*').catch(() => []),   // v63 (vacía si aún no corrió el SQL)
       ]);
-      return ok({ cuotas: cuotas || [], libro: libro || [], intenciones: intenciones || [] });
+      return ok({ cuotas: cuotas || [], libro: libro || [], intenciones: intenciones || [], liquidaciones: liquidaciones || [] });
     }
 
     // Migración única (y segura de repetir) de lo que el navegador del admin tenía guardado
@@ -265,7 +285,7 @@ async function manejar(accion, body) {
       const ad = await F.leerAdopcion(r.id);
       if (!ad) return mal(404, 'Esa adopción no está en Supabase (recargue el panel).');
       const aid = String(ad.id); const cc = String(ad.cc);
-      const C = F.calcular(await F.leerConfig());
+      const C = F.calculoPara(ad, await F.leerConfig());
       await F.asegurarCalendario(aid, cc, C, null, mes);
       const libroId = `P-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
       await F.aplicarPagoCuota({ aid, cc, mes, monto, metodo: String(body.metodo || 'Efectivo').slice(0, 30), reference: libroId, libroId, adoptanteNom: ad.nom, gdn: ad.gdn });
@@ -284,7 +304,7 @@ async function manejar(accion, body) {
       };
       const filas = (Array.isArray(body.filas) ? body.filas : []).slice(0, 2000).filter(f => ccValida(f.cc)).map(f => ({
         id: idDeFila(f), cc: String(f.cc), nom: f.nom ?? null, email: f.email ?? null, tel: f.tel ?? null, ciu: f.ciu ?? null, gdn: f.gdn ?? null,
-        inv: f.inv ?? null, ret: f.ret ?? null, mes: f.mes ?? null, est: f.est ?? null, fecha: f.fecha ?? null, pin: f.pin ?? null,
+        inv: f.inv ?? null, ret: f.ret ?? null, mes: f.mes ?? null, est: f.est ?? null, fecha: f.fecha ?? null,   // v63: sin pin
         tx_id: f.tx_id ?? null, actualizado_en: new Date().toISOString(),
       }));
       // v60: el progreso (mes) y "Ciclo completado" salen de las cuotas del SERVIDOR,
@@ -331,18 +351,71 @@ async function manejar(accion, body) {
       }
       await F.actualizar(`libro_contable?cc=eq.${F.q(ant)}`, { cc: nue });
       await F.actualizar(`intenciones_pago?cc=eq.${F.q(ant)}`, { cc: nue });
-      await F.actualizar(`guardianes?cedula=eq.${F.q(ant)}`, { cedula: nue, clave: nue.slice(-4) });
+      await F.actualizar(`guardianes?cedula=eq.${F.q(ant)}`, { cedula: nue, clave: null });
       return ok();
     }
 
     // Datos de guardián (importar respaldo JSON desde el panel)
+    // v62: (re)enviar el contrato al correo registrado de UNA adopción
+    if (accion === 'enviar_contrato') {
+      if (!idValido(body.id)) return mal(400, 'Identificador de adopción inválido.');
+      const r = await F.enviarContrato(String(body.id));
+      if (!r.ok) return mal(502, 'No se pudo enviar el contrato: ' + (r.error || 'error desconocido'));
+      return ok();
+    }
+
+    // v63: el adoptante olvidó su clave → código temporal de 8 dígitos (24 h, un solo uso).
+    // Se muestra UNA vez aquí; se guarda solo cifrado. Cierra sus sesiones abiertas.
+    if (accion === 'restablecer_clave') {
+      const r = await resolverId(body);
+      if (r.error) return mal(r.code, r.error);
+      const ad = await F.leerAdopcion(r.id);
+      if (!ad) return mal(404, 'Esa adopción no está en Supabase (recargue el panel).');
+      const t = await K.crearCodigoTemporal(String(ad.cc));
+      return ok({ codigo: t.codigo, vence_horas: t.vence_horas, nombre: ad.nom, email: ad.email });
+    }
+
+    // v63: liquidación final de UNA adopción (se calcula SIEMPRE aquí; el navegador solo muestra la vista previa)
+    if (accion === 'liquidar') {
+      if (!idValido(body.id)) return mal(400, 'Identificador de adopción inválido.');
+      const ad = await F.leerAdopcion(String(body.id));
+      if (!ad) return mal(404, 'Esa adopción no está en Supabase (recargue el panel).');
+      const d = body.datos || {};
+      const cfg = await F.leerConfig();
+      const modelo = d.modelo === 'v2' || d.modelo === 'v1' ? d.modelo : F.modeloDe(ad);
+      const base = modelo === 'v2'
+        ? { ...ad, canal_acordado: ad.canal_acordado ?? F.calcular(cfg).canalAcordado, valor_kg: ad.valor_kg ?? cfg.valor_kg, comision: ad.comision ?? cfg.comision }
+        : ad;
+      const L = F.liquidar(base, { ...d, modelo, precio_cortes: cfg.precio_cortes });
+      if (!(L.peso_canal > 0) && modelo === 'v2') return mal(400, 'Escriba el peso de la canal en kilos (el del tiquete de la planta).');
+      if (L.opcion === 'venta' && !(L.valor_venta > 0)) return mal(400, 'Escriba el valor de la venta.');
+      const fecha = /^\d{4}-\d{2}-\d{2}$/.test(String(d.fecha || '')) ? d.fecha : F.hoyISO();
+      const fila = {
+        id: ad.id, adopcion_id: ad.id, cc: ad.cc, fecha, ...L,
+        notas: String(d.notas || '').replace(/[<>]/g, '').slice(0, 500) || null,
+        actualizado_en: new Date().toISOString(),
+      };
+      await F.upsert('liquidaciones', [fila]);
+      // Libro contable: lo que queda para la Reserva (se reemplaza si se vuelve a liquidar)
+      const gid = F.gidDe(ad.gdn) || '';
+      await F.borrar(`libro_contable?id=eq.${F.q('LIQ-' + ad.id)}`).catch(() => {});
+      if (L.para_reserva) {
+        await F.upsert('libro_contable', [{
+          id: 'LIQ-' + ad.id, fecha, cc: ad.cc, adopcion_id: ad.id, adoptante: ad.nom || null,
+          concepto: (modelo === 'v2' ? 'Liquidación final (ajuste por peso y comisión)' : 'Liquidación final (parte de la Reserva, contrato v1)') + ' — ' + gid,
+          ingreso: Math.max(0, L.para_reserva), egreso: Math.max(0, -L.para_reserva), tipo: '⚖️ Liquidación', reference: null,
+        }]);
+      }
+      return ok({ liquidacion: fila });
+    }
+
     if (accion === 'guardar_guardian') {
       const d = body.datos || {};
       if (!/^G-\d{3}$/.test(String(d.id || ''))) return mal(400, 'Guardián inválido.');
       await F.upsert('guardianes', [{
         id: d.id, nombre: d.nombre ?? null, estado: 'adoptado', nombre_adoptante: d.nombreAdoptante ?? null,
         email_adoptante: d.emailAdoptante ?? null, telefono: d.telefono ?? null, direccion: d.direccion ?? null,
-        cedula: d.cedula ?? null, clave: d.clave ?? null, monto_pagado: d.montoPagado ?? null,
+        cedula: d.cedula ?? null, clave: null, monto_pagado: d.montoPagado ?? null,
         mes_pagado: d.mesPagado ?? null, tx_id: d.txId ?? null, actualizado_en: new Date().toISOString(),
       }]);
       return ok();
